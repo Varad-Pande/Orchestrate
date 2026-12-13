@@ -9,11 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from google import genai
 from google.genai import types
 from pydantic import ValidationError
 
-from config import GEMINI_MODEL, TRACES_DIR
+from config import GEMINI_MODEL, OLLAMA_BASE_URL, TRACES_DIR
 from prompts import SYSTEM_PROMPT, build_case_prompt
 from schemas import CampaignPlan
 from tools import CampaignToolkit
@@ -128,18 +129,37 @@ def _build_tool_declarations() -> list[types.FunctionDeclaration]:
     ]
 
 
+def _build_ollama_tools() -> list[dict[str, Any]]:
+    """Build OpenAI/Ollama tool JSON schema from the Gemini FunctionDeclarations."""
+    out: list[dict[str, Any]] = []
+    for fd in _build_tool_declarations():
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": fd.name,
+                    "description": fd.description,
+                    "parameters": fd.parameters_json_schema,
+                },
+            }
+        )
+    return out
+
+
 class CampaignAgent:
-    """Tool-using Gemini campaign planning agent with self-verification and trace export."""
+    """Tool-using Gemini/Ollama campaign planning agent with self-verification and trace export."""
 
     def __init__(
         self,
-        client: genai.Client,
+        client: genai.Client | None,
         toolkit: CampaignToolkit,
         usage_tracker: UsageTracker,
         model: str = GEMINI_MODEL,
         traces_dir: Path = TRACES_DIR,
         max_tool_turns: int = 8,
         max_repair_turns: int = 2,
+        provider: str = "gemini",
+        ollama_base_url: str = OLLAMA_BASE_URL,
     ) -> None:
         self.client = client
         self.toolkit = toolkit
@@ -148,7 +168,10 @@ class CampaignAgent:
         self.traces_dir = traces_dir
         self.max_tool_turns = max_tool_turns
         self.max_repair_turns = max_repair_turns
+        self.provider = provider
+        self.ollama_base_url = ollama_base_url.rstrip("/")
         self._tool_config = types.Tool(function_declarations=_build_tool_declarations())
+        self._ollama_tools = _build_ollama_tools()
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "get_request_and_brief":
@@ -220,6 +243,179 @@ class CampaignAgent:
         )
         return {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": int(tot_tok or (in_tok + out_tok))}
 
+    def _ollama_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        use_tools: bool = True,
+        json_mode: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": 0.1, "num_ctx": 16384},
+        }
+        if use_tools:
+            payload["tools"] = self._ollama_tools
+        if json_mode:
+            payload["format"] = "json"
+
+        with httpx.Client(timeout=600.0) as hclient:
+            resp = hclient.post(f"{self.ollama_base_url}/api/chat", json=payload)
+            resp.raise_for_status()
+            return resp.json()
+
+    def _run_case_ollama(self, req: dict[str, str], trace: dict[str, Any]) -> tuple[CampaignPlan, dict[str, Any]]:
+        case_id = req["case_id"]
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": build_case_prompt(req)},
+        ]
+        raw_final_text = ""
+
+        for turn_idx in range(self.max_tool_turns):
+            data = self._ollama_chat(messages, use_tools=True, json_mode=False)
+            in_tok = int(data.get("prompt_eval_count") or 0)
+            out_tok = int(data.get("eval_count") or 0)
+            tok_info = {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok}
+            self.usage_tracker.record(
+                provider="ollama",
+                model=self.model,
+                call_type="agent_reasoning",
+                case_id=case_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+
+            msg = data.get("message") or {}
+            messages.append(msg)
+            tcalls = msg.get("tool_calls") or []
+            parsed_calls = []
+            for tc in tcalls:
+                fn = tc.get("function") or {}
+                fn_name = fn.get("name", "")
+                fn_args = fn.get("arguments") or {}
+                if isinstance(fn_args, str):
+                    try:
+                        fn_args = json.loads(fn_args)
+                    except Exception:
+                        fn_args = {}
+                parsed_calls.append({"name": fn_name, "args": fn_args})
+
+            trace["turns"].append(
+                {
+                    "turn": turn_idx + 1,
+                    "phase": "tool_loop",
+                    "usage": tok_info,
+                    "function_calls": parsed_calls,
+                    "text_preview": (msg.get("content") or "")[:500] if not parsed_calls else "",
+                }
+            )
+            if not parsed_calls:
+                raw_final_text = msg.get("content") or ""
+                break
+
+            for pc in parsed_calls:
+                result = self._dispatch_tool(pc["name"], pc["args"])
+                trace["tool_calls"].append({"turn": turn_idx + 1, "tool": pc["name"], "args": pc["args"], "result": result})
+                messages.append({"role": "tool", "name": pc["name"], "content": json.dumps(result, ensure_ascii=False)})
+
+        if not raw_final_text:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Stop calling tools and output ONLY the final CampaignPlan JSON object now.",
+                }
+            )
+            data = self._ollama_chat(messages, use_tools=False, json_mode=True)
+            in_tok = int(data.get("prompt_eval_count") or 0)
+            out_tok = int(data.get("eval_count") or 0)
+            tok_info = {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok}
+            self.usage_tracker.record(
+                provider="ollama",
+                model=self.model,
+                call_type="agent_synthesis",
+                case_id=case_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+            raw_final_text = (data.get("message") or {}).get("content") or ""
+            messages.append(data.get("message") or {"role": "assistant", "content": raw_final_text})
+            trace["turns"].append(
+                {
+                    "turn": len(trace["turns"]) + 1,
+                    "phase": "forced_synthesis",
+                    "usage": tok_info,
+                    "text_preview": raw_final_text[:500],
+                }
+            )
+
+        plan: CampaignPlan | None = None
+        for repair_idx in range(self.max_repair_turns + 1):
+            parse_error: str | None = None
+            try:
+                parsed = json.loads(_extract_json_text(raw_final_text))
+                parsed["case_id"] = case_id
+                plan = CampaignPlan.model_validate(parsed)
+            except (json.JSONDecodeError, ValidationError, TypeError) as exc:
+                parse_error = f"JSON/Schema validation error: {exc}"
+                plan = None
+
+            if plan is not None:
+                v_res = verify_case_plan(self.toolkit, plan)
+                trace["verification_attempts"].append(
+                    {
+                        "attempt": repair_idx + 1,
+                        "passed": v_res.passed,
+                        "errors": v_res.errors,
+                        "warnings": v_res.warnings,
+                        "checks": v_res.checks,
+                    }
+                )
+                if v_res.passed:
+                    break
+                feedback = (
+                    "Your campaign plan failed deterministic verification. Fix EVERY issue below and return ONLY the corrected JSON object:\n- "
+                    + "\n- ".join(v_res.errors)
+                )
+            else:
+                trace["verification_attempts"].append(
+                    {"attempt": repair_idx + 1, "passed": False, "errors": [parse_error], "warnings": [], "checks": {}}
+                )
+                feedback = f"Invalid JSON/schema ({parse_error}). Return ONLY a valid CampaignPlan JSON object."
+
+            if repair_idx >= self.max_repair_turns:
+                break
+
+            messages.append({"role": "user", "content": feedback})
+            data = self._ollama_chat(messages, use_tools=False, json_mode=True)
+            in_tok = int(data.get("prompt_eval_count") or 0)
+            out_tok = int(data.get("eval_count") or 0)
+            tok_info = {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok}
+            self.usage_tracker.record(
+                provider="ollama",
+                model=self.model,
+                call_type="agent_repair",
+                case_id=case_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
+            raw_final_text = (data.get("message") or {}).get("content") or ""
+            messages.append(data.get("message") or {"role": "assistant", "content": raw_final_text})
+            trace["turns"].append(
+                {
+                    "turn": len(trace["turns"]) + 1,
+                    "phase": f"repair_{repair_idx + 1}",
+                    "usage": tok_info,
+                    "text_preview": raw_final_text[:500],
+                }
+            )
+
+        if plan is None:
+            raise RuntimeError(f"Failed to produce valid CampaignPlan for {case_id}: {raw_final_text[:300]}")
+        return plan, trace
+
     def run_case(self, case_id: str, save_trace: bool = True) -> tuple[CampaignPlan, dict[str, Any]]:
         """Execute the full tool-calling, structured output, and verification loop for one case."""
         t0 = time.monotonic()
@@ -228,6 +424,7 @@ class CampaignAgent:
             "case_id": case_id,
             "campaign_id": req["campaign_id"],
             "as_of": req["as_of"],
+            "provider": self.provider,
             "model": self.model,
             "started_at_utc": datetime.now(timezone.utc).isoformat(),
             "turns": [],
@@ -236,6 +433,18 @@ class CampaignAgent:
             "final_plan": None,
             "status": "running",
         }
+
+        if self.provider == "ollama":
+            plan, trace = self._run_case_ollama(req, trace)
+            trace["final_plan"] = plan.model_dump()
+            trace["duration_sec"] = round(time.monotonic() - t0, 2)
+            trace["status"] = "passed" if trace["verification_attempts"][-1]["passed"] else "completed_with_warnings"
+            if save_trace:
+                self.traces_dir.mkdir(parents=True, exist_ok=True)
+                (self.traces_dir / f"{case_id}.json").write_text(
+                    json.dumps(trace, indent=2, ensure_ascii=False), encoding="utf-8", newline="\n"
+                )
+            return plan, trace
 
         contents: list[types.Content] = [
             types.Content(role="user", parts=[types.Part.from_text(text=build_case_prompt(req))])

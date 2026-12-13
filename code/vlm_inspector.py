@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
 from google import genai
 from google.genai import types
 
-from config import DATASET_DIR, GEMINI_VLM_MODEL
+from config import DATASET_DIR, GEMINI_VLM_MODEL, OLLAMA_BASE_URL, OLLAMA_VLM_MODEL
 from usage_tracker import UsageTracker
 
 _VLM_PROMPT = """Inspect this marketing creative asset carefully for a performance marketing analyst.
@@ -31,10 +33,14 @@ class MediaInspector:
         client: genai.Client | None,
         usage_tracker: UsageTracker,
         model: str = GEMINI_VLM_MODEL,
+        provider: str = "gemini",
+        ollama_base_url: str = OLLAMA_BASE_URL,
     ) -> None:
         self.client = client
         self.usage_tracker = usage_tracker
         self.model = model
+        self.provider = provider
+        self.ollama_base_url = ollama_base_url
         self._cache: dict[str, str] = {}
         self._lock = threading.Lock()
         self._asset_locks: dict[str, threading.Lock] = {}
@@ -74,6 +80,58 @@ class MediaInspector:
                     "status": "missing_file",
                     "visual_summary": f"Media file not found at {media_rel_path}.",
                 }
+
+            if self.provider == "ollama":
+                ext = full_path.suffix.lower()
+                if ext in (".mp4", ".mov", ".webm"):
+                    return {
+                        "media_path": media_rel_path,
+                        "status": "video_metadata_only",
+                        "visual_summary": (
+                            f"Local Ollama mode: raw video file {media_rel_path} ({full_path.stat().st_size} bytes) "
+                            "cannot be decoded directly by image-only local VLM; rely on video_segment_metrics and ad copy."
+                        ),
+                    }
+                if not self.model:
+                    return {
+                        "media_path": media_rel_path,
+                        "status": "no_vlm_model",
+                        "visual_summary": "No Ollama VLM model configured; inspect ad copy and metrics.",
+                    }
+                try:
+                    b64_img = base64.b64encode(full_path.read_bytes()).decode("ascii")
+                    with httpx.Client(timeout=180.0) as hclient:
+                        resp = hclient.post(
+                            f"{self.ollama_base_url}/api/chat",
+                            json={
+                                "model": self.model,
+                                "stream": False,
+                                "options": {"temperature": 0.1},
+                                "messages": [{"role": "user", "content": _VLM_PROMPT, "images": [b64_img]}],
+                            },
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()
+                    in_tok = int(data.get("prompt_eval_count") or 0)
+                    out_tok = int(data.get("eval_count") or 0)
+                    self.usage_tracker.record(
+                        provider="ollama",
+                        model=self.model,
+                        call_type="vlm_inspection",
+                        case_id=case_id,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+                    summary = (data.get("message", {}).get("content") or "").strip() or "No visual summary returned."
+                    with self._lock:
+                        self._cache[media_rel_path] = summary
+                    return {"media_path": media_rel_path, "status": "ok", "visual_summary": summary}
+                except Exception as exc:
+                    return {
+                        "media_path": media_rel_path,
+                        "status": "error",
+                        "visual_summary": f"Ollama VLM inspection failed: {exc}",
+                    }
 
             if self.client is None:
                 return {

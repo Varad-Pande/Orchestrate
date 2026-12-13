@@ -198,3 +198,71 @@ def test_agent_loop_trace_and_evaluator_with_mock_client(tmp_path: Path) -> None
     assert eval_res["verdict"] == "PASS"
     assert eval_res["evidence_ok"] and eval_res["reasoning_ok"] and eval_res["decision_ok"]
 
+
+def test_ollama_agent_loop_with_mock(tmp_path: Path) -> None:
+    """Test Ollama tool-calling loop, trace export, and $0.00 cost tracking via mocked _ollama_chat."""
+    from agent import CampaignAgent
+    from evaluation.main import evaluate_case
+
+    with open(SAMPLE_OUTPUT_CSV, encoding="utf-8", newline="") as f:
+        sample_row = next(csv.DictReader(f))
+    expected_plan_payload = {
+        "case_id": sample_row["case_id"],
+        "allocations_json": json.loads(sample_row["allocations_json"]),
+        "unallocated_budget_usd": float(sample_row["unallocated_budget_usd"]),
+        "decision_metrics_json": json.loads(sample_row["decision_metrics_json"]),
+        "creative_recommendations_json": json.loads(sample_row["creative_recommendations_json"]),
+        "comparisons_json": json.loads(sample_row["comparisons_json"]),
+        "evidence_refs_json": json.loads(sample_row["evidence_refs_json"]),
+        "rationale": sample_row["rationale"],
+    }
+
+    responses = [
+        {
+            "prompt_eval_count": 120,
+            "eval_count": 45,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "get_request_and_brief", "arguments": {"case_id": "case_01"}}},
+                    {"function": {"name": "query_case_scopes_and_limits", "arguments": {"case_id": "case_01"}}},
+                    {"function": {"name": "query_performance", "arguments": {"case_id": "case_01"}}},
+                    {"function": {"name": "query_ab_tests", "arguments": {"case_id": "case_01"}}},
+                    {"function": {"name": "query_video_segments", "arguments": {"case_id": "case_01"}}},
+                    {"function": {"name": "inspect_creative_and_peer_ads", "arguments": {"case_id": "case_01", "inspect_media": False}}},
+                ],
+            },
+        },
+        {
+            "prompt_eval_count": 600,
+            "eval_count": 250,
+            "message": {"role": "assistant", "content": json.dumps(expected_plan_payload)},
+        },
+    ]
+
+    repo = DataRepository()
+    tracker = UsageTracker()
+    inspector = MediaInspector(client=None, usage_tracker=tracker, provider="ollama")
+    toolkit = CampaignToolkit(repo=repo, media_inspector=inspector)
+    agent = CampaignAgent(
+        client=None,
+        toolkit=toolkit,
+        usage_tracker=tracker,
+        model="qwen2.5:7b",
+        provider="ollama",
+        traces_dir=tmp_path,
+    )
+    idx = {"i": 0}
+
+    def _fake_ollama_chat(messages, *, use_tools=True, json_mode=False):
+        r = responses[idx["i"]]
+        idx["i"] += 1
+        return r
+
+    agent._ollama_chat = _fake_ollama_chat  # type: ignore[method-assign]
+    plan, trace = agent.run_case("case_01", save_trace=True)
+    assert trace["status"] == "passed"
+    assert tracker.summarize(1)["total_estimated_cost_usd"] == 0.0
+    assert evaluate_case(toolkit, "case_01", plan, trace)["verdict"] == "PASS"
+

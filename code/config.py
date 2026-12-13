@@ -25,10 +25,14 @@ SAMPLE_OUTPUT_CSV = DATASET_DIR / "sample_output.csv"
 load_dotenv(REPO_ROOT / ".env", override=False)
 load_dotenv(CODE_DIR / ".env", override=False)
 
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 _raw_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 GEMINI_API_KEY = "" if _raw_key in ("", "your_gemini_api_key_here", "your_actual_gemini_api_key") else _raw_key
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_VLM_MODEL = os.getenv("GEMINI_VLM_MODEL", "gemini-3.5-flash-lite")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_VLM_MODEL = os.getenv("OLLAMA_VLM_MODEL", "gemma3:4b")
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
 
 # Approximate USD per 1M tokens for usage_report.md cost estimation
@@ -42,8 +46,10 @@ MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
 }
 
 
-def get_model_pricing(model_name: str) -> dict[str, float]:
+def get_model_pricing(model_name: str, provider: str = "google") -> dict[str, float]:
     """Return per-1M-token USD pricing for a model, matching by prefix if needed."""
+    if provider == "ollama":
+        return {"input": 0.0, "output": 0.0}
     if model_name in MODEL_PRICING_USD_PER_1M:
         return MODEL_PRICING_USD_PER_1M[model_name]
     for prefix, prices in MODEL_PRICING_USD_PER_1M.items():

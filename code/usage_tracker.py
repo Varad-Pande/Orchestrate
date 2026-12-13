@@ -42,7 +42,7 @@ class UsageTracker:
         in_tok = max(0, int(input_tokens or 0))
         out_tok = max(0, int(output_tokens or 0))
         tot_tok = int(total_tokens) if total_tokens is not None else (in_tok + out_tok)
-        pricing = get_model_pricing(model)
+        pricing = get_model_pricing(model, provider=provider)
         cost = (in_tok / 1_000_000.0) * pricing["input"] + (out_tok / 1_000_000.0) * pricing["output"]
         rec = UsageRecord(
             provider=provider,

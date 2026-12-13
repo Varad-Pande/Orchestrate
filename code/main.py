@@ -18,8 +18,12 @@ from config import (
     GEMINI_API_KEY,
     GEMINI_MODEL,
     GEMINI_VLM_MODEL,
+    LLM_PROVIDER,
     MARKETING_REQUESTS_CSV,
     MAX_WORKERS,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
+    OLLAMA_VLM_MODEL,
     SAMPLE_REQUESTS_CSV,
     TRACES_DIR,
 )
@@ -138,32 +142,49 @@ def main() -> None:
     parser.add_argument("--cases", type=str, default=None, help="Comma-separated case_ids to run.")
     parser.add_argument("--limit", type=int, default=None, help="Max number of cases to run.")
     parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="Parallel worker threads.")
-    parser.add_argument("--model", type=str, default=GEMINI_MODEL, help="Gemini model name.")
-    parser.add_argument("--vlm-model", type=str, default=GEMINI_VLM_MODEL, help="Gemini VLM model name.")
+    parser.add_argument("--provider", type=str, default=LLM_PROVIDER, choices=["gemini", "ollama"], help="LLM provider.")
+    parser.add_argument("--model", type=str, default=None, help="Model name override.")
+    parser.add_argument("--vlm-model", type=str, default=None, help="VLM model name override.")
     parser.add_argument("--resume", action="store_true", help="Reuse existing passing traces if present.")
     args = parser.parse_args()
 
-    if not GEMINI_API_KEY:
-        raise SystemExit(
-            "GEMINI_API_KEY is not set. Set GEMINI_API_KEY in your environment or .env before running code/main.py."
-        )
+    provider = args.provider.lower()
+    if provider == "gemini":
+        if not GEMINI_API_KEY:
+            raise SystemExit(
+                "GEMINI_API_KEY is not set. Set GEMINI_API_KEY in your environment or .env before running code/main.py."
+            )
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        model_name = args.model or GEMINI_MODEL
+        vlm_model_name = args.vlm_model or GEMINI_VLM_MODEL
+    else:
+        client = None
+        model_name = args.model or OLLAMA_MODEL
+        vlm_model_name = args.vlm_model or OLLAMA_VLM_MODEL
 
     input_csv = SAMPLE_REQUESTS_CSV if args.sample else MARKETING_REQUESTS_CSV
     output_csv = args.output or (DEFAULT_OUTPUT_CSV if not args.sample else EVAL_DIR / "sample_predictions.csv")
     cases_filter = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     case_ids = load_case_ids(input_csv, cases_filter, args.limit)
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
     repo = DataRepository()
     usage_tracker = UsageTracker()
-    media_inspector = MediaInspector(client=client, usage_tracker=usage_tracker, model=args.vlm_model)
+    media_inspector = MediaInspector(
+        client=client,
+        usage_tracker=usage_tracker,
+        model=vlm_model_name,
+        provider=provider,
+        ollama_base_url=OLLAMA_BASE_URL,
+    )
     toolkit = CampaignToolkit(repo=repo, media_inspector=media_inspector)
     agent = CampaignAgent(
         client=client,
         toolkit=toolkit,
         usage_tracker=usage_tracker,
-        model=args.model,
+        model=model_name,
         traces_dir=args.traces_dir,
+        provider=provider,
+        ollama_base_url=OLLAMA_BASE_URL,
     )
 
     plans_by_id: dict[str, CampaignPlan] = {}
