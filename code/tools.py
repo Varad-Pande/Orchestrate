@@ -261,7 +261,14 @@ class CampaignToolkit:
                     )
             else:
                 nv = total_outcomes * (outcome_val - incentive_cost) - total_spend
-                primary = {"name": "net_value", "value": round(nv, 2), "unit": "USD", "status": outcome_status}
+                primary = {
+                    "name": "net_value",
+                    "value": round(nv, 2),
+                    "unit": "USD",
+                    "status": outcome_status,
+                }
+                if total_spend > 0:
+                    primary["net_value_per_spend_usd"] = round(nv / total_spend, 2)
         else:
             primary = {"name": objective, "value": None, "unit": "USD", "status": "unavailable"}
 

@@ -13,6 +13,5 @@ chat_transcript.zip
 code.zip
 output.csv
 submission-stage/
-code/evaluation/sample_predictions.csv
-code/evaluation/sample_evaluation.md
-code/evaluation/sample_usage_report.md
+code/evaluation/*sample*
+code/evaluation/test_*
