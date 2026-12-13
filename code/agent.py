@@ -176,6 +176,8 @@ class CampaignAgent:
             "system_instruction": SYSTEM_PROMPT,
             "temperature": 0.1,
         }
+        if "lite" not in self.model.lower():
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=1536)
         if use_tools:
             cfg_kwargs["tools"] = [self._tool_config]
         if structured_schema is not None:
@@ -193,6 +195,9 @@ class CampaignAgent:
                 )
             except Exception as exc:
                 last_exc = exc
+                msg = str(exc)
+                if "GenerateRequestsPerDay" in msg or "PerDay" in msg:
+                    break
                 wait = min(30.0, 2.0 ** attempt)
                 time.sleep(wait)
         raise RuntimeError(f"Gemini API call failed after retries: {last_exc}") from last_exc
@@ -200,7 +205,9 @@ class CampaignAgent:
     def _record_usage(self, response: types.GenerateContentResponse, case_id: str, call_type: str) -> dict[str, int]:
         usage = getattr(response, "usage_metadata", None)
         in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
-        out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        cand_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        thought_tok = int(getattr(usage, "thoughts_token_count", 0) or 0)
+        out_tok = cand_tok + thought_tok
         tot_tok = getattr(usage, "total_token_count", None)
         self.usage_tracker.record(
             provider="google",

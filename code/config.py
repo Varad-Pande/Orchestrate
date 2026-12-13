@@ -27,16 +27,18 @@ load_dotenv(CODE_DIR / ".env", override=False)
 
 _raw_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 GEMINI_API_KEY = "" if _raw_key in ("", "your_gemini_api_key_here", "your_actual_gemini_api_key") else _raw_key
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-GEMINI_VLM_MODEL = os.getenv("GEMINI_VLM_MODEL", GEMINI_MODEL)
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "6"))
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_VLM_MODEL = os.getenv("GEMINI_VLM_MODEL", "gemini-3.5-flash-lite")
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
 
 # Approximate USD per 1M tokens for usage_report.md cost estimation
 MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-3.8-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.5-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.5-flash-lite": {"input": 0.10, "output": 0.40},
     "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
     "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
-    "gemini-2.0-flash": {"input": 0.10, "output": 0.40},
 }
 
 

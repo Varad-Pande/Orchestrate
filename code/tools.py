@@ -7,6 +7,7 @@ import glob
 import re
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -663,13 +664,23 @@ class CampaignToolkit:
             ).fetchall()
         ]
         target_set = set(ad_ids) if ad_ids else None
+        to_inspect = [
+            r for r in rows
+            if inspect_media and r["media_path"] and (target_set is None or r["ad_id"] in target_set)
+        ]
+        inspections: dict[str, dict[str, Any]] = {}
+        if to_inspect:
+            with ThreadPoolExecutor(max_workers=min(4, len(to_inspect))) as pool:
+                futs = {
+                    r["ad_id"]: pool.submit(self.media_inspector.inspect_asset, r["media_path"], case_id)
+                    for r in to_inspect
+                }
+                for aid, fut in futs.items():
+                    inspections[aid] = fut.result()
+
         results: list[dict[str, Any]] = []
         for r in rows:
             entry = dict(r)
-            should_inspect = inspect_media and (target_set is None or r["ad_id"] in target_set)
-            if should_inspect and r["media_path"]:
-                entry["media_inspection"] = self.media_inspector.inspect_asset(r["media_path"], case_id=case_id)
-            else:
-                entry["media_inspection"] = None
+            entry["media_inspection"] = inspections.get(r["ad_id"])
             results.append(entry)
         return {"case_id": case_id, "campaign_id": req["campaign_id"], "ads": results}
