@@ -1,0 +1,18 @@
+# Keep logs, staged traces, secrets, caches, and generated submission files out of version control
+log.txt
+.env
+code/.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+code/.cache/
+code/traces/
+agent-trace/
+agent-trace.zip
+chat_transcript.zip
+code.zip
+output.csv
+submission-stage/
+code/evaluation/sample_predictions.csv
+code/evaluation/sample_evaluation.md
+code/evaluation/sample_usage_report.md
