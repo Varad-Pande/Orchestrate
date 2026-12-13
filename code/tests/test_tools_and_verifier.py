@@ -131,3 +131,70 @@ def test_multi_delivery_pooling_and_referenced_extract() -> None:
     ref_ids = {d["delivery_id"] for d in perf46["referenced_extra_deliveries"]}
     assert "delivery_1963" in (inelig_ids | ref_ids)
 
+
+def test_agent_loop_trace_and_evaluator_with_mock_client(tmp_path: Path) -> None:
+    """Test multi-turn tool dispatch, trace writing, usage tracking, and evaluator using a mocked Gemini response."""
+    from types import SimpleNamespace
+    from agent import CampaignAgent
+    from evaluation.main import evaluate_case
+
+    with open(SAMPLE_OUTPUT_CSV, encoding="utf-8", newline="") as f:
+        sample_row = next(csv.DictReader(f))
+    expected_plan_payload = {
+        "case_id": sample_row["case_id"],
+        "allocations_json": json.loads(sample_row["allocations_json"]),
+        "unallocated_budget_usd": float(sample_row["unallocated_budget_usd"]),
+        "decision_metrics_json": json.loads(sample_row["decision_metrics_json"]),
+        "creative_recommendations_json": json.loads(sample_row["creative_recommendations_json"]),
+        "comparisons_json": json.loads(sample_row["comparisons_json"]),
+        "evidence_refs_json": json.loads(sample_row["evidence_refs_json"]),
+        "rationale": sample_row["rationale"],
+    }
+
+    turn_calls = [
+        SimpleNamespace(
+            candidates=[SimpleNamespace(content=None)],
+            function_calls=[
+                SimpleNamespace(name="get_request_and_brief", args={"case_id": "case_01"}),
+                SimpleNamespace(name="query_case_scopes_and_limits", args={"case_id": "case_01"}),
+                SimpleNamespace(name="query_performance", args={"case_id": "case_01"}),
+                SimpleNamespace(name="query_ab_tests", args={"case_id": "case_01"}),
+                SimpleNamespace(name="query_video_segments", args={"case_id": "case_01"}),
+                SimpleNamespace(name="inspect_creative_and_peer_ads", args={"case_id": "case_01", "inspect_media": False}),
+            ],
+            text="",
+            usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=40, total_token_count=140),
+        ),
+        SimpleNamespace(
+            candidates=[SimpleNamespace(content=None)],
+            function_calls=[],
+            text=json.dumps(expected_plan_payload),
+            usage_metadata=SimpleNamespace(prompt_token_count=500, candidates_token_count=200, total_token_count=700),
+        ),
+    ]
+
+    class _FakeModels:
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def generate_content(self, **kwargs):
+            resp = turn_calls[self.idx]
+            self.idx += 1
+            return resp
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    repo = DataRepository()
+    tracker = UsageTracker()
+    inspector = MediaInspector(client=None, usage_tracker=tracker)
+    toolkit = CampaignToolkit(repo=repo, media_inspector=inspector)
+    agent = CampaignAgent(client=fake_client, toolkit=toolkit, usage_tracker=tracker, traces_dir=tmp_path)
+
+    plan, trace = agent.run_case("case_01", save_trace=True)
+    assert trace["status"] == "passed"
+    assert (tmp_path / "case_01.json").exists()
+    assert tracker.summarize(1)["total_tokens"] == 840
+
+    eval_res = evaluate_case(toolkit, "case_01", plan, trace)
+    assert eval_res["verdict"] == "PASS"
+    assert eval_res["evidence_ok"] and eval_res["reasoning_ok"] and eval_res["decision_ok"]
+
