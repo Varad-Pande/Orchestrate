@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,6 +147,29 @@ def _build_ollama_tools() -> list[dict[str, Any]]:
     return out
 
 
+class RateLimiter:
+    """Thread-safe minimum-interval rate limiter for RPM compliance."""
+
+    def __init__(self, rpm: float = 0.0) -> None:
+        self.min_interval = (60.0 / rpm) if rpm and rpm > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next_time = 0.0
+
+    def wait(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next_time:
+                sleep_for = self._next_time - now
+                self._next_time += self.min_interval
+            else:
+                sleep_for = 0.0
+                self._next_time = now + self.min_interval
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+
 class CampaignAgent:
     """Tool-using Gemini/Ollama campaign planning agent with self-verification and trace export."""
 
@@ -160,6 +184,7 @@ class CampaignAgent:
         max_repair_turns: int = 2,
         provider: str = "gemini",
         ollama_base_url: str = OLLAMA_BASE_URL,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.client = client
         self.toolkit = toolkit
@@ -170,6 +195,7 @@ class CampaignAgent:
         self.max_repair_turns = max_repair_turns
         self.provider = provider
         self.ollama_base_url = ollama_base_url.rstrip("/")
+        self.rate_limiter = rate_limiter
         self._tool_config = types.Tool(function_declarations=_build_tool_declarations())
         self._ollama_tools = _build_ollama_tools()
 
@@ -211,6 +237,8 @@ class CampaignAgent:
         last_exc: Exception | None = None
         for attempt in range(5):
             try:
+                if self.rate_limiter is not None:
+                    self.rate_limiter.wait()
                 return self.client.models.generate_content(
                     model=self.model,
                     contents=contents,
@@ -221,8 +249,10 @@ class CampaignAgent:
                 msg = str(exc)
                 if "GenerateRequestsPerDay" in msg or "PerDay" in msg:
                     break
-                wait = min(30.0, 2.0 ** attempt)
-                time.sleep(wait)
+                m = re.search(r"retryDelay[\"']?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)s", msg)
+                m2 = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+                delay = float(m.group(1)) + 2.0 if m else (float(m2.group(1)) + 2.0 if m2 else min(30.0, 2.0 ** attempt))
+                time.sleep(min(70.0, delay))
         raise RuntimeError(f"Gemini API call failed after retries: {last_exc}") from last_exc
 
     def _record_usage(self, response: types.GenerateContentResponse, case_id: str, call_type: str) -> dict[str, int]:

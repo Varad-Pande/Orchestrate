@@ -11,7 +11,7 @@ from typing import Any
 
 from google import genai
 
-from agent import CampaignAgent
+from agent import CampaignAgent, RateLimiter
 from config import (
     DEFAULT_OUTPUT_CSV,
     EVAL_DIR,
@@ -142,10 +142,16 @@ def main() -> None:
     parser.add_argument("--cases", type=str, default=None, help="Comma-separated case_ids to run.")
     parser.add_argument("--limit", type=int, default=None, help="Max number of cases to run.")
     parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="Parallel worker threads.")
+    parser.add_argument("--rpm", type=float, default=0.0, help="Optional max requests per minute pacing (0 = unlimited).")
     parser.add_argument("--provider", type=str, default=LLM_PROVIDER, choices=["gemini", "ollama"], help="LLM provider.")
     parser.add_argument("--model", type=str, default=None, help="Model name override.")
     parser.add_argument("--vlm-model", type=str, default=None, help="VLM model name override.")
     parser.add_argument("--resume", action="store_true", help="Reuse existing passing traces if present.")
+    parser.add_argument(
+        "--best-effort",
+        action="store_true",
+        help="Write completed rows and exit 0 even if some cases fail (e.g. daily quota exhaustion).",
+    )
     args = parser.parse_args()
 
     provider = args.provider.lower()
@@ -169,12 +175,14 @@ def main() -> None:
 
     repo = DataRepository()
     usage_tracker = UsageTracker()
+    rate_limiter = RateLimiter(rpm=args.rpm)
     media_inspector = MediaInspector(
         client=client,
         usage_tracker=usage_tracker,
         model=vlm_model_name,
         provider=provider,
         ollama_base_url=OLLAMA_BASE_URL,
+        rate_limiter=rate_limiter,
     )
     toolkit = CampaignToolkit(repo=repo, media_inspector=media_inspector)
     agent = CampaignAgent(
@@ -185,6 +193,7 @@ def main() -> None:
         traces_dir=args.traces_dir,
         provider=provider,
         ollama_base_url=OLLAMA_BASE_URL,
+        rate_limiter=rate_limiter,
     )
 
     plans_by_id: dict[str, CampaignPlan] = {}
@@ -232,8 +241,14 @@ def main() -> None:
                 if done_count % 10 == 0 or done_count == len(case_ids):
                     print(f"[{done_count}/{len(case_ids)}] {cid}: {trace['status']} ({trace.get('duration_sec', 0)}s)")
             except Exception as exc:
-                errors.append((cid, str(exc)))
-                print(f"[{done_count}/{len(case_ids)}] {cid}: ERROR - {exc}")
+                err_msg = str(exc)
+                errors.append((cid, err_msg))
+                print(f"[{done_count}/{len(case_ids)}] {cid}: ERROR - {err_msg[:220]}")
+                if args.best_effort and ("GenerateRequestsPerDay" in err_msg or "PerDay" in err_msg):
+                    print("Daily quota reached; cancelling remaining queued cases and saving completed rows...")
+                    for rem_fut in futures:
+                        rem_fut.cancel()
+                    break
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with open(output_csv, "w", encoding="utf-8", newline="\n") as f:
@@ -249,7 +264,7 @@ def main() -> None:
 
     print(f"Wrote {len(plans_by_id)}/{len(case_ids)} rows to {output_csv}")
     print(f"Wrote token usage report to {usage_report_path}")
-    if errors:
+    if errors and not args.best_effort:
         raise SystemExit(f"{len(errors)} case(s) failed: {errors[:5]}")
 
 

@@ -38,8 +38,15 @@ MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
 # Approximate USD per 1M tokens for usage_report.md cost estimation
 MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "gemini-3.8-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.7-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.6-flash": {"input": 0.30, "output": 2.50},
     "gemini-3.5-flash": {"input": 0.30, "output": 2.50},
     "gemini-3.5-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-3.1-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-4-argon": {"input": 0.30, "output": 2.50},
+    "gemini-4-carbon": {"input": 0.30, "output": 2.50},
+    "gemini-4-hydrogen": {"input": 0.30, "output": 2.50},
+    "gemini-4-neon": {"input": 0.30, "output": 2.50},
     "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
     "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00},

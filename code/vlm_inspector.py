@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +37,14 @@ class MediaInspector:
         model: str = GEMINI_VLM_MODEL,
         provider: str = "gemini",
         ollama_base_url: str = OLLAMA_BASE_URL,
+        rate_limiter: Any = None,
     ) -> None:
         self.client = client
         self.usage_tracker = usage_tracker
         self.model = model
         self.provider = provider
         self.ollama_base_url = ollama_base_url
+        self.rate_limiter = rate_limiter
         self._cache: dict[str, str] = {}
         self._lock = threading.Lock()
         self._asset_locks: dict[str, threading.Lock] = {}
@@ -147,14 +151,31 @@ class MediaInspector:
 
             raw_bytes = full_path.read_bytes()
             try:
-                response = self.client.models.generate_content(
-                    model=self.model,
-                    contents=[
-                        types.Part.from_bytes(data=raw_bytes, mime_type=mime_type),
-                        _VLM_PROMPT,
-                    ],
-                    config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=700),
-                )
+                response = None
+                last_exc: Exception | None = None
+                for attempt in range(4):
+                    try:
+                        if self.rate_limiter is not None:
+                            self.rate_limiter.wait()
+                        response = self.client.models.generate_content(
+                            model=self.model,
+                            contents=[
+                                types.Part.from_bytes(data=raw_bytes, mime_type=mime_type),
+                                _VLM_PROMPT,
+                            ],
+                            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=700),
+                        )
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        msg = str(exc)
+                        if "GenerateRequestsPerDay" in msg or "PerDay" in msg:
+                            raise
+                        m = re.search(r"retryDelay[\"']?\s*[:=]\s*[\"']?(\d+(?:\.\d+)?)s", msg)
+                        delay = float(m.group(1)) + 2.0 if m else min(30.0, 2.0 ** attempt)
+                        time.sleep(min(70.0, delay))
+                if response is None:
+                    raise RuntimeError(f"VLM failed after retries: {last_exc}")
                 usage = getattr(response, "usage_metadata", None)
                 in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
                 cand_tok = int(getattr(usage, "candidates_token_count", 0) or 0)

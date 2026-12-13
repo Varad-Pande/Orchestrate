@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -211,6 +212,18 @@ def verify_case_plan(toolkit: CampaignToolkit, plan: CampaignPlan) -> Verificati
 
     if not plan.rationale.strip():
         errors.append("rationale must be non-empty.")
+
+    limit_reasons = " ".join(str(l.get("reason", "")) for l in scopes_info.get("active_ad_limits", [])).lower()
+    combined_req = f"{req['question'].lower()} {limit_reasons}"
+    if re.search(r"\$\d+.*per\s+(?:arm|proposed)", combined_req) or "media floor" in combined_req:
+        proposed = [c for c in plan.comparisons_json if c.status == "proposed"]
+        if not proposed:
+            errors.append("Request specifies test pricing/media floor, so comparisons_json must include a status='proposed' comparison.")
+        elif any(c.fits_budget is None or c.estimated_cost_usd is None for c in proposed):
+            errors.append(
+                "Request specifies test pricing/media floor, so the proposed comparison must include "
+                "estimated_cost_usd, available_for_test_usd, and fits_budget (plus fits_deadline if a test result date is given)."
+            )
 
     if not plan.evidence_refs_json:
         warnings.append("evidence_refs_json is empty.")
